@@ -89,6 +89,8 @@ float gHaze;
 float gSoft;
 float gFar;
 float gKeep = 1.0;
+float gCone = 0.0;
+bool gExact = false;
 
 void useBody(int b){
   gBody = b;
@@ -123,9 +125,21 @@ vec3 toLocal(vec3 p){ return toLocalDir(p - gPos) / gRad; }
 vec3 toWorldDir(vec3 d){ return vec3(d.x, d.y * gSa - d.z * gCa, d.y * gCa + d.z * gSa); }
 vec3 toWorld(vec3 p){ return toWorldDir(p) * gRad + gPos; }
 
+vec4 lerpRow(sampler2D s, int row, float u){
+  float n = float(textureSize(s, 0).x);
+  float x = u * n - 0.5;
+  float i = floor(x);
+  return mix(texelFetch(s, ivec2(int(mod(i, n)), row), 0), texelFetch(s, ivec2(int(mod(i + 1.0, n)), row), 0), x - i);
+}
+
 void profAt(vec3 pl, out vec4 a, out vec4 b, out float r, out float turn){
   r = length(pl.xz);
   turn = fract(atan(pl.z, pl.x) / TAU - gGlass.z);
+  if (gExact){
+    a = lerpRow(uShape, gBody * 2, turn);
+    b = lerpRow(uShape, gBody * 2 + 1, turn);
+    return;
+  }
   float v = (gRow * 2.0 + 0.5) / float(NB * 2);
   a = texture(uShape, vec2(turn, v));
   b = texture(uShape, vec2(turn, v + 1.0 / float(NB * 2)));
@@ -144,7 +158,7 @@ float mapBody(vec3 pl){
   float lo = a.x;
   float hi = max(a.y, max(a.w, b.y));
   if (hi - lo < 1e-4) return 9.0;
-  vec4 wv = texture(uWarp, vec2(turn, (gRow + 0.5) / float(NB)));
+  vec4 wv = gExact ? lerpRow(uWarp, gBody, turn) : texture(uWarp, vec2(turn, (gRow + 0.5) / float(NB)));
   float hw = (hi - lo) * 0.5;
   float x = r - (lo + hi) * 0.5;
   float lift = wv.x * gGlass.x;
@@ -153,7 +167,7 @@ float mapBody(vec3 pl){
   float tip = 0.0;
   float ripple = 0.0;
   if (float(gBody) == uFocus){
-    vec4 rg = texture(uRing, vec2(turn, 0.25));
+    vec4 rg = gExact ? lerpRow(uRing, 0, turn) : texture(uRing, vec2(turn, 0.25));
     float rho = clamp((r - uSpan.x) / uSpan.y, 0.0, 1.0);
     float inv = 1.0 - rho;
     lift += rg.x * inv * inv + rg.y * 2.0 * rho * inv + rg.z * rho * rho;
@@ -188,8 +202,9 @@ float planD(vec3 pl){
 }
 
 float arcLine(vec3 d, vec3 axis, float c, float w){
-  float x = (dot(d, axis) - c) / w;
-  return exp(-x * x);
+  float wide = sqrt(w * w + gCone * gCone);
+  float x = (dot(d, axis) - c) / wide;
+  return exp(-x * x) * w / wide;
 }
 
 vec3 arcs(vec3 d){
@@ -233,10 +248,11 @@ vec3 skyBase(vec3 d){
 }
 
 vec3 studio(vec3 d){
+  float s = gCone * 0.4;
   float k1 = max(dot(d, uKey), 0.0);
-  vec3 c = uKeyCol * (smoothstep(0.9, 0.975, k1) * 1.2 + pow(k1, 5.0) * 0.08);
+  vec3 c = uKeyCol * (smoothstep(0.9 - s, 0.975 + s, k1) * 1.2 + pow(k1, 5.0) * 0.08);
   float k2 = max(dot(d, uRim), 0.0);
-  c += (uInk * 1.6 + 0.18) * (smoothstep(0.93, 0.988, k2) * 1.4 + pow(k2, 8.0) * 0.06) * (1.0 + 1.5 * uScore.z);
+  c += (uInk * 1.6 + 0.18) * (smoothstep(0.93 - s, 0.988 + s, k2) * 1.4 + pow(k2, 8.0) * 0.06) * (1.0 + 1.5 * uScore.z);
   return c + arcs(d);
 }
 
@@ -380,11 +396,13 @@ float sphereAt(vec3 ro, vec3 rd, vec3 c, float r){
 
 vec3 normalAt(vec3 p){
   const vec2 e = vec2(0.0025, -0.0025);
-  return normalize(
-      e.xyy * mapBody(p + e.xyy)
+  gExact = true;
+  vec3 n = e.xyy * mapBody(p + e.xyy)
     + e.yyx * mapBody(p + e.yyx)
     + e.yxy * mapBody(p + e.yxy)
-    + e.xxx * mapBody(p + e.xxx));
+    + e.xxx * mapBody(p + e.xxx);
+  gExact = false;
+  return normalize(n);
 }
 
 Hit traceLocal(vec3 ro, vec3 rd, float steps, float core){
@@ -700,7 +718,12 @@ vec3 shadeGlass(Hit h, vec3 dl, vec3 rd, float steps){
   vec3 tint = mix(vec3(1.0), film(ndv + r * 0.6) * 1.7, min(uIrid + uPulse.w * focus, 0.9));
   float bend = smoothstep(0.2, 0.7, length(fwidth(ng)));
   vec3 rdir = toWorldDir(reflect(dl, nl));
-  vec3 refl = mix(envAt(rdir), calmEnv(rdir), bend) * f * tint;
+  gCone = length(fwidth(rdir)) * 0.41;
+  gKeep = 1.0 / (1.0 + gCone * gCone * uAir.w * 0.5);
+  vec3 sharp = envAt(rdir);
+  gCone = 0.0;
+  gKeep = 1.0;
+  vec3 refl = mix(sharp, calmEnv(rdir), bend) * f * tint;
 
   vec3 di = refract(dl, ng, 1.0 / uIor);
   vec3 pin = pl - ng * 0.006;
